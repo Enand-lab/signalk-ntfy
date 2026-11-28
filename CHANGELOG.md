@@ -10,6 +10,11 @@ This project adheres to [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 - **`index.js` deja un unico listener vivo**: al arrancar (o al guardar ajustes) se para el listener anterior antes de crear el nuevo, y el arranque diferido del cambio de servidor se cancela en `stop()`. Antes cada arranque dejaba el anterior conectado y los sockets se acumulaban contra el servidor.
 - Pruebas de reconexion en `test/listener-reconnect.test.js` (`npm test`): contra un servidor WebSocket falso que responde `429`, que completa el handshake y aguanta, o que completa el handshake y cierra al instante. Comprueban que nunca hay mas de una conexion en vuelo, que los intentos siguen la escalera de retardos del plugin (sin reiniciarse en cada conexion lograda), que tras `stop()` no queda ningun intento y que cinco ciclos de arranque/parada no dejan ningun socket ni temporizador vivo.
 
+### Ficha del paquete (App Store)
+- `package.json` declara `author` (`Enand-lab`): sin el campo, la tarjeta del plugin en la App Store cae al `maintainer` de npm, que no es una persona.
+- `icon.png` pasa a 256x256 (media 256x249): la documentacion de publicacion pide un icono cuadrado. El dibujo no cambia; solo se anade relleno transparente.
+- Nuevo workflow `.github/workflows/plugin-ci.yml`: llama al `plugin-ci` reutilizable de Signal K y ejecuta `npm test` en cada push, para que la pestana Indicators muestre la matriz de plataformas.
+
 ### Notas
 - Sin cambios de configuracion ni de comportamiento observable cuando el servidor responde con normalidad: el listener se comporta como en la 0.2.0.
 

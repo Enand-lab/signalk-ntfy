@@ -2,6 +2,7 @@
   "name": "signalk-ntfy",
   "version": "0.2.1",
   "description": "Send SignalK notifications to ntfy.sh or self-hosted ntfy servers",
+  "author": "Enand-lab",
   "main": "index.js",
   "scripts": {
     "test": "node test/exclude-paths.test.js && node test/listener-reconnect.test.js"
