@@ -8,6 +8,9 @@ let plugin = null;
 let currentApp = null;
 let currentConfig = {};
 let listenerInstance = null;
+// Temporizador del arranque diferido del listener (cambio de servidor o
+// reconexion manual). Se cancela en stop() para que no quede vivo detras.
+let listenerRestartTimer = null;
 let unsubscribes = [];
 let retryQueue = null;
 
@@ -272,6 +275,34 @@ function publishServerStatus(app, config) {
   app.debug(`[ntfy] Estado publicado: ${config.activeServerId}`);
 }
 
+// --- Ciclo de vida del listener de comandos ---
+// El listener es un recurso UNICO: un solo WebSocket contra el servidor. Estas
+// dos funciones son el unico camino por el que se arranca o se para, para que no
+// pueda quedar mas de una instancia viva. Sin esta disciplina, cada guardado de
+// ajustes dejaba la anterior conectada y el barco acumulaba sockets hasta agotar
+// el cupo del servidor ntfy (429 para todo el que compartia la IP publica).
+
+// Para la instancia viva, si la hay. Idempotente.
+function stopCurrentListener() {
+  if (listenerInstance) {
+    stopListener(listenerInstance);
+    listenerInstance = null;
+  }
+}
+
+// Arranca el listener tras un retardo, cancelando cualquier arranque pendiente
+// para no acumular temporizadores. `onStarted` recibe la instancia nueva.
+function scheduleListenerStart(delayMs, onStarted) {
+  if (listenerRestartTimer) {
+    clearTimeout(listenerRestartTimer);
+    listenerRestartTimer = null;
+  }
+  listenerRestartTimer = setTimeout(() => {
+    listenerRestartTimer = null;
+    onStarted();
+  }, delayMs);
+}
+
 module.exports = function(app) {
   if (plugin) return plugin;
   
@@ -341,14 +372,14 @@ module.exports = function(app) {
       if (listenerInstance && oldServerId && newServerId && oldServerId !== newServerId) {
         currentApp.debug(`[ntfy] Servidor cambió vía UI: ${oldServerId} → ${newServerId}`);
         
-        stopListener(listenerInstance);
-        listenerInstance = null; // Limpiar referencia
+        stopCurrentListener();
         
         if (currentConfig.listenForCommands) {
-          setTimeout(() => {
+          scheduleListenerStart(1000, () => {
             listenerInstance = startListener(currentApp, currentConfig);
+            if (currentApp.signalkNtfyPlugin) currentApp.signalkNtfyPlugin.listenerInstance = listenerInstance;
             currentApp.debug('[ntfy] ✅ Listeners reconectados (vía UI)');
-          }, 1000);
+          });
         }
         
         // ¡CRUCIAL! Salir de la función para evitar que el código continúe 
@@ -498,6 +529,12 @@ module.exports = function(app) {
       // from here on is live.
       replayingCache = false;
       
+      // Un solo listener vivo: si ya habia uno (una recarga de ajustes, por
+      // ejemplo), se para antes de arrancar el nuevo. Sin esto cada guardado
+      // dejaba el anterior conectado y los sockets se acumulaban. Se para
+      // aunque listenForCommands haya pasado a false: si no, el anterior
+      // seguiria conectado.
+      stopCurrentListener();
       if (currentConfig.listenForCommands) {
         listenerInstance = startListener(currentApp, currentConfig);
         currentApp.debug('[ntfy] Listener de comandos iniciado');
@@ -514,18 +551,20 @@ module.exports = function(app) {
         config: currentConfig,
         reconnectListeners: function() {
           currentApp.debug('[ntfy] 🔄 Ejecutando reconexión de listeners...');
-          if (this.listenerInstance) {
-            stopListener(this.listenerInstance);
-            currentApp.debug('[ntfy] Listeners anteriores detenidos');
-          }
-          if (this.config.listenForCommands) {
-            setTimeout(() => {
-              this.listenerInstance = startListener(currentApp, this.config);
+          // La referencia buena es la del modulo, no la copia que se guardo al
+          // crear el plugin: esa se queda obsoleta en cuanto arranca otro
+          // listener y dejaba vivo el anterior.
+          stopCurrentListener();
+          currentApp.debug('[ntfy] Listeners anteriores detenidos');
+          if (currentConfig.listenForCommands) {
+            scheduleListenerStart(1000, () => {
+              listenerInstance = startListener(currentApp, currentConfig);
+              this.listenerInstance = listenerInstance;
               currentApp.debug('[ntfy] ✅ Listeners reconectados exitosamente');
-              const activeSrv = this.config.servers.find(s => s.id === this.config.activeServerId);
+              const activeSrv = currentConfig.servers.find(s => s.id === currentConfig.activeServerId);
               currentApp.debug(`[ntfy] Servidor activo listeners: ${activeSrv?.url}`);
-              currentApp.debug(`[ntfy] Topics: ${this.config.commandsTopic}/${this.config.responsesTopic}`);
-            }, 1000);
+              currentApp.debug(`[ntfy] Topics: ${currentConfig.commandsTopic}/${currentConfig.responsesTopic}`);
+            });
           }
         }
       };
@@ -537,10 +576,13 @@ module.exports = function(app) {
       currentApp.debug('[ntfy] Deteniendo plugin...');
       unsubscribes.forEach(unsub => unsub());
       unsubscribes = [];
-      if (listenerInstance) {
-        stopListener(listenerInstance);
-        listenerInstance = null;
+      // Cancelar el arranque diferido antes de parar: si no, el temporizador
+      // disparaba despues del stop y dejaba un listener vivo.
+      if (listenerRestartTimer) {
+        clearTimeout(listenerRestartTimer);
+        listenerRestartTimer = null;
       }
+      stopCurrentListener();
       if (retryQueue) {
         retryQueue.cancelAll();
         retryQueue = null;

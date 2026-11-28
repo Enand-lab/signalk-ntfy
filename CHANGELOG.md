@@ -3,6 +3,16 @@
 All notable changes to the `signalk-ntfy` plugin are documented in this file.  
 This project adheres to [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) standards.
 
+## [0.2.1] - 2026-11-28
+
+### Fixed
+- **El listener de comandos ya no multiplica conexiones ni agota el servidor ntfy**: cuando el servidor respondia `429` (cupo por IP agotado) o estaba caido, el plugin podia acumular reconexiones y sockets hasta dejar sin notificaciones a todos los clientes de la misma IP. Ahora el listener sostiene tres invariantes: nunca abre un WebSocket si ya hay uno conectando o abierto; nunca programa un reintento si ya hay uno pendiente; y `stop()` cancela el reintento programado, cierra el socket y marca el listener como parado, de modo que ningun cierre tardio puede reprogramar nada. Ademas, el backoff solo vuelve a su primer escalon si la conexion aguanta abierta 30 s: un servidor que acepta y cierra al instante ya no deja el reintento clavado en 5 s.
+- **`index.js` deja un unico listener vivo**: al arrancar (o al guardar ajustes) se para el listener anterior antes de crear el nuevo, y el arranque diferido del cambio de servidor se cancela en `stop()`. Antes cada arranque dejaba el anterior conectado y los sockets se acumulaban contra el servidor.
+- Pruebas de reconexion en `test/listener-reconnect.test.js` (`npm test`): contra un servidor WebSocket falso que responde `429`, que completa el handshake y aguanta, o que completa el handshake y cierra al instante. Comprueban que nunca hay mas de una conexion en vuelo, que los intentos siguen la escalera de retardos del plugin (sin reiniciarse en cada conexion lograda), que tras `stop()` no queda ningun intento y que cinco ciclos de arranque/parada no dejan ningun socket ni temporizador vivo.
+
+### Notas
+- Sin cambios de configuracion ni de comportamiento observable cuando el servidor responde con normalidad: el listener se comporta como en la 0.2.0.
+
 ## [0.2.0] - 2026-11-10
 
 ### Added
