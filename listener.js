@@ -16,6 +16,8 @@ const WebSocket = require('ws');
 const RETRY_SECONDS = [5, 10, 15, 20, 30, 45, 60, 120];
 // Sin trafico durante este tiempo, un socket abierto se considera sordo (el
 // servidor puede haber dejado de responder sin cerrar) y se fuerza su cierre.
+// Cuenta como trafico cualquier trama entrante: los mensajes de texto y tambien
+// las tramas de control ping/pong (ver marcarActividad en connect()).
 const INACTIVITY_TIMEOUT = 600000;
 // Una conexion debe aguantar abierta este tiempo para devolver el backoff a su
 // primer escalon. Sin esta guardia, un servidor que acepta y cierra al instante
@@ -87,12 +89,14 @@ function startListener(app, config, options = {}) {
   const token = activeServer.token;
 
   // Inyectables desde el banco de pruebas (no se pasan en produccion): los
-  // retardos reales son de segundos y una prueba no puede esperarlos.
+  // retardos y los plazos reales son de segundos y una prueba no puede
+  // esperarlos.
   const retrySeconds = Array.isArray(options.retrySeconds) && options.retrySeconds.length > 0
     ? options.retrySeconds
     : RETRY_SECONDS;
   const stableAfterMs = Number.isFinite(options.stableAfterMs) ? options.stableAfterMs : STABLE_AFTER_MS;
   const inactivityTimeout = Number.isFinite(options.inactivityTimeout) ? options.inactivityTimeout : INACTIVITY_TIMEOUT;
+  const heartbeatIntervalMs = Number.isFinite(options.heartbeatIntervalMs) ? options.heartbeatIntervalMs : HEARTBEAT_INTERVAL;
 
   let ws = null;               // socket actual, o null si no hay ninguno
   let pingTimer = null;
@@ -149,15 +153,26 @@ function startListener(app, config, options = {}) {
     });
 
     let lastActivity = Date.now();
+    // Cualquier trafico entrante cuenta como actividad, no solo los mensajes de
+    // texto. El servidor ntfy mantiene viva la suscripcion WebSocket con tramas
+    // PING del protocolo (server/server.go de ntfy 2.15.0), no con mensajes
+    // JSON: la libreria ws responde PONG sola pero NO emite 'message', asi que
+    // mirar solo 'message' dejaba lastActivity clavado en el arranque y el
+    // latido cerraba cada ~10 min una conexion sana. El ping del servidor y el
+    // pong a nuestro propio ping demuestran que el socket sigue vivo.
+    const marcarActividad = () => { lastActivity = Date.now(); };
+    socket.on('ping', marcarActividad);
+    socket.on('pong', marcarActividad);
+
     heartbeatTimer = setInterval(() => {
       if (socket.readyState === WebSocket.OPEN && Date.now() - lastActivity > inactivityTimeout) {
         app.debug('[ntfy] ⚠️ WebSocket inactivo. Forzando reconexión...');
         socket.close();
       }
-    }, HEARTBEAT_INTERVAL);
+    }, heartbeatIntervalMs);
 
     socket.on('message', (data) => {
-      lastActivity = Date.now();
+      marcarActividad();
       const msg = data.toString();
       app.debug(`[ntfy] 📥 Mensaje recibido: ${msg}`);
 

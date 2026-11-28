@@ -2,16 +2,21 @@
 // Pruebas de reconexion del listener WebSocket (signalk-ntfy) — sin tocar
 // Signal K ni la red del barco.
 //
-// Monta un servidor ntfy falso en 127.0.0.1 con cuatro modos (rechaza el
+// Monta un servidor ntfy falso en 127.0.0.1 con varios modos (rechaza el
 // upgrade con 429, completa el handshake y aguanta, completa el handshake y
-// cierra al instante) y comprueba sobre el codigo real que:
+// cierra al instante, completa el handshake y solo manda PINGs, completa el
+// handshake y se queda sordo) y comprueba sobre el codigo real que:
 //   1. nunca hay mas de UNA conexion en vuelo a la vez;
 //   2. el numero de intentos no supera el que marcan los retardos del plugin
 //      (tambien cuando el servidor acepta y cierra al instante: el backoff no
 //      debe reiniciarse en cada conexion lograda);
 //   3. tras stop() no queda ningun intento, ni socket, ni temporizador vivo;
 //   4. cinco ciclos de arranque/parada no dejan nada detras, ni en el listener
-//      suelto ni en el plugin completo de index.js.
+//      suelto ni en el plugin completo de index.js;
+//   5. una conexion que el servidor mantiene viva SOLO con pings no se cierra
+//      por el guardian de inactividad (el defecto de la 0.2.1);
+//   6. un servidor realmente sordo (ni ping ni mensaje) SIGUE provocando el
+//      cierre: la proteccion no se pierde.
 //
 // Uso:  node test/listener-reconnect.test.js
 // Salida: linea por comprobacion y codigo 0 si todo pasa, 1 si algo falla.
@@ -81,12 +86,16 @@ function instalarLibroMayor() {
 }
 
 // Servidor ntfy falso. Modos:
-//   '429'  -> rechaza el upgrade con 429 (el caso medido a bordo).
-//   'ok'   -> completa el handshake y aguanta abierto (socket ESTAB, el caso
-//             que se acumulaba en el barco).
-//   'flap' -> completa el handshake y cierra al instante (servidor que acepta
-//             y cierra: el backoff no debe reiniciarse en cada conexion).
-function crearServidorFalso({ modo = '429' } = {}) {
+//   '429'   -> rechaza el upgrade con 429 (el caso medido a bordo).
+//   'ok'    -> completa el handshake y aguanta abierto (socket ESTAB, el caso
+//              que se acumulaba en el barco).
+//   'flap'  -> completa el handshake y cierra al instante (servidor que acepta
+//              y cierra: el backoff no debe reiniciarse en cada conexion).
+//   'ping'  -> completa el handshake y SOLO manda tramas PING del protocolo
+//              (ningun mensaje de texto): es como mantiene vivo el ntfy real una
+//              suscripcion WebSocket.
+//   'sordo' -> completa el handshake y no manda nada (ni ping ni mensaje).
+function crearServidorFalso({ modo = '429', pingEveryMs = 30 } = {}) {
   const estado = {
     intentos: 0,
     enVuelo: 0,
@@ -94,6 +103,8 @@ function crearServidorFalso({ modo = '429' } = {}) {
     sockets: new Set(),
     t0: 0,
     marcas: [],
+    pingsEnviados: 0,
+    pingTimers: new Set(),
   };
   const srv = http.createServer((req, res) => { res.writeHead(404); res.end(); });
   const wss = new WebSocket.Server({ noServer: true });
@@ -120,12 +131,30 @@ function crearServidorFalso({ modo = '429' } = {}) {
     }
     wss.handleUpgrade(req, socket, head, (ws) => {
       if (modo === 'flap') setTimeoutReal(() => ws.close(), 1);
+      if (modo === 'ping') {
+        // Solo tramas PING del protocolo, nunca un mensaje de texto: el cliente
+        // ws responde PONG solo, pero mirar unicamente 'message' haria que el
+        // guardian viera la conexion como sorda.
+        const t = setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) {
+            estado.pingsEnviados += 1;
+            ws.ping();
+          }
+        }, pingEveryMs);
+        estado.pingTimers.add(t);
+        ws.on('close', () => { clearInterval(t); estado.pingTimers.delete(t); });
+      }
+      // 'sordo': handshake completo y nada mas.
     });
   });
   return { srv, estado, wss };
 }
 
-function cerrarServidor(srv) {
+function cerrarServidor(srv, estado) {
+  if (estado && estado.pingTimers) {
+    for (const t of estado.pingTimers) clearInterval(t);
+    estado.pingTimers.clear();
+  }
   if (typeof srv.closeAllConnections === 'function') srv.closeAllConnections();
   srv.close();
 }
@@ -216,7 +245,7 @@ async function casoTormenta429() {
   check('tras stop() no queda ningun socket abierto', estado.sockets.size === 0,
     `${estado.sockets.size} socket(s)`);
 
-  cerrarServidor(srv);
+  cerrarServidor(srv, estado);
 }
 
 // --- 2) servidor que acepta y cierra al instante: el backoff no se reinicia -
@@ -247,7 +276,7 @@ async function casoFlap() {
   check('tras stop() no hay ningun intento mas', estado.intentos === antes,
     `${estado.intentos - antes} intento(s) despues de stop()`);
 
-  cerrarServidor(srv);
+  cerrarServidor(srv, estado);
 }
 
 // --- 3) cinco ciclos de arranque/parada del listener suelto ---------------
@@ -279,7 +308,7 @@ async function casoCiclosListener() {
     `${libro.vivos.size} vivo(s), base ${base}`);
 
   libro.restaurar();
-  cerrarServidor(srv);
+  cerrarServidor(srv, estado);
 }
 
 // --- 4) cinco ciclos de arranque/parada del plugin completo --------------
@@ -323,7 +352,76 @@ async function casoCiclosPlugin() {
     `${libro.vivos.size} vivo(s), base ${base}`);
 
   libro.restaurar();
-  cerrarServidor(srv);
+  cerrarServidor(srv, estado);
+}
+
+// --- 5) servidor que solo manda PINGs: el guardian no cierra una conexion viva
+async function casoPingSolo() {
+  console.log('\n[5] servidor que solo manda PINGs: el guardian no cierra una conexion viva');
+  const { srv, estado } = crearServidorFalso({ modo: 'ping', pingEveryMs: 30 });
+  await escuchar(srv);
+  const puerto = srv.address().port;
+  const app = appFalsa();
+  // Tiempos inyectables: el umbral de inactividad y la cadencia del latido se
+  // acortan para no esperar los 600 s / 30 s de produccion.
+  const opciones = {
+    retrySeconds: [0.05],
+    stableAfterMs: 50,
+    inactivityTimeout: 150,
+    heartbeatIntervalMs: 40,
+  };
+
+  estado.t0 = Date.now();
+  const inst = startListener(app, configListener(puerto), opciones);
+  // Se espera bastante mas que el umbral (150 ms) y que varios latidos (40 ms).
+  await esperar(600);
+
+  check('el servidor mando varios pings (la prueba no es vacua)', estado.pingsEnviados >= 5,
+    `${estado.pingsEnviados} ping(s)`);
+  check('solo se abrio UNA conexion (no se reconecto)', estado.intentos === 1,
+    `${estado.intentos} intento(s)`);
+  check('la conexion sigue abierta', estado.sockets.size === 1, `${estado.sockets.size} socket(s)`);
+  check('el guardian NO la declaro inactiva',
+    !app._debug.some((m) => m.includes('inactivo')), 'hay un aviso de inactividad');
+
+  inst.stop();
+  await esperar(120);
+  check('tras stop() no queda ningun socket abierto', estado.sockets.size === 0,
+    `${estado.sockets.size} socket(s)`);
+
+  cerrarServidor(srv, estado);
+}
+
+// --- 6) servidor realmente sordo: el guardian SIGUE cerrando --------------
+async function casoSordo() {
+  console.log('\n[6] servidor sordo (ni ping ni mensaje): el guardian sigue cerrando');
+  const { srv, estado } = crearServidorFalso({ modo: 'sordo' });
+  await escuchar(srv);
+  const puerto = srv.address().port;
+  const app = appFalsa();
+  const opciones = {
+    retrySeconds: [0.05],
+    stableAfterMs: 50,
+    inactivityTimeout: 150,
+    heartbeatIntervalMs: 40,
+  };
+
+  estado.t0 = Date.now();
+  const inst = startListener(app, configListener(puerto), opciones);
+  await esperar(400);
+
+  check('el guardian cerro la conexion sorda (hubo reconexion)', estado.intentos >= 2,
+    `${estado.intentos} intento(s)`);
+  check('el cierre lo provoco el latido de inactividad',
+    app._debug.some((m) => m.includes('inactivo')), 'no hay aviso de inactividad');
+  check('nunca mas de 1 conexion en vuelo', estado.maxEnVuelo === 1, `max=${estado.maxEnVuelo}`);
+
+  inst.stop();
+  await esperar(120);
+  check('tras stop() no queda ningun socket abierto', estado.sockets.size === 0,
+    `${estado.sockets.size} socket(s)`);
+
+  cerrarServidor(srv, estado);
 }
 
 (async () => {
@@ -333,6 +431,8 @@ async function casoCiclosPlugin() {
   await casoFlap();
   await casoCiclosListener();
   await casoCiclosPlugin();
+  await casoPingSolo();
+  await casoSordo();
   console.log('\n' + '='.repeat(60));
   if (fallos > 0) {
     console.log(`RESULTADO: ${fallos} FALLO(S)`);
